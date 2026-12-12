@@ -88,7 +88,7 @@ extensions/             浏览器扩展（Chrome / Firefox）与油猴脚本，�
 - 原子写：临时文件 + fsync + rename
 - 损坏：保留 `state.json.broken`，以默认值启动
 - 手改的 `null` 条目在加载时丢弃
-- 分段表与 torrent 元数据在数据目录下各自的子目录
+- 分段表在下载文件旁，以 0600 写入；种子客户端元数据位于应用数据目录
 
 ## 6. 界面
 
@@ -100,15 +100,15 @@ extensions/             浏览器扩展（Chrome / Firefox）与油猴脚本，�
 ## 7. 本地 API 与远程页
 
 - 只监听回环；打开「远程控制」后监听所有网卡
-- Bearer token，常量时间比较；页面里的 token 按 JS 字面量转义
+- 只接受 Bearer 请求头，常量时间比较；写操作限 POST，远程添加任务不能指定本机目录或本地种子路径
 - 端点：`health`、`downloads`、`add`、`pause`、`resume`、`remove`、`queues`、`queue`、`options`
 - 状态同时给机器值 `status` 与本地化 `statusText`
-- 远程页在启动时按当前语言渲染一次，每个请求只替换 token
+- 远程页每次响应生成 CSP nonce，禁止外部嵌套。令牌仅在当前页面内存中，刷新后重输；局域网 HTTP 不提供传输加密
 
 ## 8. 外部程序
 
 - `tools.Manager` 先找 PATH，再找应用目录，最后自己下载：
-  - yt-dlp：官方原生二进制
+  - yt-dlp：首次安装前比对官方 SHA2-256SUMS 中对应文件的 SHA-256，校验失败保留原版本
   - gallery-dl：Windows 根据 PyPI 稳定版本从 Codeberg 取官方 exe；其他平台用 `python3 -m pip` 将 gallery-dl 和运行依赖安装到应用的独立目录
 - 进度从程序的输出解析（`--progress-template`），文件从 `--print after_move:filepath` 认领
 - 同一应用共用一个安装管理器和互斥量，两个视频同时开始不会写同一个 `.part`
@@ -119,9 +119,9 @@ extensions/             浏览器扩展（Chrome / Firefox）与油猴脚本，�
 GET /repos/logdns/downmygo/releases/latest → 比较版本
 下载资产 → 校验 assets[].digest（SHA-256）→ 写 <data>/updates/
 助手脚本：等进程退出 → 替换 → 重新打开
-  macOS：hdiutil 挂载 dmg，拷出 .app
+  macOS：hdiutil 挂载 dmg，在目标卷暂存 .app，再交换新旧版本
   Windows：静默运行 NSIS 安装包
-  Linux：解包 tar.gz，覆盖可执行文件
+  Linux：解包 tar.gz，同目录暂存后替换可执行文件
 ```
 
 ## 10. 构建与发布

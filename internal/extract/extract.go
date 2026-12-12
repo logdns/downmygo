@@ -1,11 +1,9 @@
-// Package extract unpacks an archive a download finished with: zip, 7z,
-// rar, tar, tar.gz, tar.bz2 and tar.xz, into a folder beside it. It
-// refuses entries that would leave that folder, so an archive cannot
-// write where it likes.
+// Package extract unpacks downloads inside a bounded filesystem root.
 package extract
 
 import (
 	"archive/zip"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -14,99 +12,110 @@ import (
 	"strings"
 )
 
-// Supported reports whether the file's name is an archive this package
-// can open.
 func Supported(name string) bool {
 	_, ok := kindOf(name)
 	return ok
 }
 
-// Options say where to unpack and what to leave out.
 type Options struct {
-	// Dir is the folder to write into; empty means a folder beside the
-	// archive, named after it without the extension.
-	Dir string
-	// Overwrite replaces files that are already there.
-	Overwrite bool
+	Dir        string // default: a folder beside the archive
+	Overwrite  bool
+	MaxBytes   int64 // zero uses the 8 GiB default
+	MaxEntries int   // zero uses the 50,000 entry default
 }
 
-// Result is what an extraction wrote.
 type Result struct {
-	Dir   string
-	Files int
-	Bytes int64
+	Dir            string
+	Files, Skipped int
+	Bytes          int64
 }
 
-// safePath joins dir and name, refusing anything that would leave dir.
-func safePath(dir, name string) (string, error) {
-	name = filepath.FromSlash(name)
-	if name == "" {
-		return "", errors.New("an entry has no name")
-	}
-	if filepath.IsAbs(name) {
-		return "", fmt.Errorf("the archive holds an absolute path: %s", name)
-	}
-	clean := filepath.Clean(name)
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("the archive reaches outside its folder: %s", name)
-	}
-	full := filepath.Join(dir, clean)
-	// Belt and braces: the joined path must still be under dir.
-	rel, err := filepath.Rel(dir, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("the archive reaches outside its folder: %s", name)
-	}
-	return full, nil
+type output struct {
+	*os.Root
+	Options
+	result  Result
+	entries int
 }
 
-func extractZip(archive, dir string, opts Options, res *Result) error {
+// Use the actual streamed size, not just the header. Keep an existing file
+// intact on decoder errors and never truncate an existing hard link.
+func (o *output) entry(name string, mode os.FileMode, size int64, open func() (io.ReadCloser, error)) error {
+	o.entries++
+	if o.entries > o.MaxEntries {
+		return errors.New("archive entry limit exceeded")
+	}
+	name = filepath.FromSlash(strings.ReplaceAll(name, `\`, "/"))
+	if !filepath.IsLocal(name) || strings.Contains(name, ":") || strings.Contains("/"+filepath.ToSlash(name)+"/", "/../") {
+		return fmt.Errorf("unsafe archive path: %q", name)
+	}
+	name = filepath.Clean(name)
+	if mode.IsDir() {
+		return o.MkdirAll(name, 0755)
+	}
+	if !mode.IsRegular() || open == nil {
+		o.result.Skipped++
+		return nil
+	}
+	left := o.MaxBytes - o.result.Bytes
+	if size > left {
+		return errors.New("archive output limit exceeded")
+	}
+	if err := o.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return err
+	}
+	if stat, err := o.Lstat(name); err == nil {
+		if !stat.Mode().IsRegular() {
+			return fmt.Errorf("unsafe archive destination: %q", name)
+		}
+		if !o.Overwrite {
+			o.result.Skipped++
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	target := name
+	if o.Overwrite {
+		target = filepath.Join(filepath.Dir(name), ".extract-"+rand.Text())
+	}
+	out, err := o.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(out, io.LimitReader(r, left+1))
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if n > left {
+		err = errors.New("archive output limit exceeded")
+	}
+	if err == nil && o.Overwrite {
+		err = o.Rename(target, name)
+	}
+	if err != nil {
+		_ = o.Remove(target)
+		return err
+	}
+	o.result.Files++
+	o.result.Bytes += n
+	return nil
+}
+
+func extractZip(archive string, o *output) error {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
 	for _, f := range zr.File {
-		target, err := safePath(dir, f.Name)
-		if err != nil {
+		if err := o.entry(f.Name, f.Mode(), f.FileInfo().Size(), f.Open); err != nil {
 			return err
 		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if !opts.Overwrite {
-			if _, err := os.Stat(target); err == nil {
-				continue
-			}
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		n, err := writeFile(target, rc)
-		rc.Close()
-		if err != nil {
-			return err
-		}
-		res.Files++
-		res.Bytes += n
 	}
 	return nil
-}
-
-func writeFile(target string, r io.Reader) (int64, error) {
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return 0, err
-	}
-	n, err := io.Copy(out, r)
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	return n, err
 }

@@ -117,17 +117,15 @@ func main() {
 			}
 		})
 
-		if a.Settings().RemoteEnabled {
-			if err := a.StartAPI(true); err != nil {
-				log.Printf("downmygo: remote control: %v", err)
-			}
+		if err := a.StartAPI(a.Settings().RemoteEnabled); err != nil {
+			log.Printf("downmygo: API: %v", err)
 		}
 		go a.WatchClipboard()
 
 		a.AddFromArgs(os.Args[1:])
 
 		if a.Settings().CheckUpdates {
-			go a.CheckForUpdates()
+			a.CheckForUpdates()
 		}
 	})
 

@@ -41,7 +41,7 @@ Not a clone of IDM and not a fork: it keeps what a downloader needs and does it 
 
 **Feeds and unpacking** · RSS and Atom subscriptions · zip, 7z, rar, tar, gz, bz2 and xz unpacked after a download, refusing entries that leave the folder
 
-**Network** · encrypted DNS (DoH and DoT) · a bind address for a VPN kill switch · debrid (Real-Debrid, AllDebrid)
+**Network** · encrypted DNS (DoH and DoT) · source IP binding for HTTP downloads · debrid (Real-Debrid, AllDebrid)
 
 **Automation** · a local API and a phone page · an MCP server · a command line · `downmygo://` and `magnet:` links
 
@@ -65,7 +65,7 @@ From [Releases](https://github.com/logdns/downmygo/releases):
 
 ## Build
 
-Use Go 1.27.4 or newer. The MyGo CLI is pinned in `go.mod`; no global install is needed. See the [development and release checklist (Chinese)](docs/05-development.md).
+Use Go 1.27.5 or newer. The MyGo CLI is pinned in `go.mod`; no global install is needed. See the [development and release checklist (Chinese)](docs/05-development.md).
 
 ```sh
 git clone https://github.com/logdns/downmygo
@@ -97,7 +97,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
      -d '{"url":"https://example.com/a.zip"}' http://127.0.0.1:8463/api/add
 ```
 
-Turn on Options → Advanced → “Let phones on the local network control downmygo”, then open `http://<computer-ip>:8463` on the phone.
+By default the API listens on loopback only. Use a Bearer header, not a query token, and POST for mutations. For phone control, enable LAN access in Options → Advanced, open `http://<computer-ip>:8463` and enter the token after each page load. LAN traffic uses plain HTTP: use only trusted networks and never expose the port to the internet.
 
 ## Documentation
 

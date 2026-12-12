@@ -25,9 +25,20 @@ func Download(ctx context.Context, client *http.Client, asset Asset, dir string,
 		return "", errors.New("the release asset lacks a valid SHA-256 digest; install manually")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Minute}
+		if !strings.HasPrefix(asset.URL, "https://github.com/logdns/downmygo/releases/download/") {
+			return "", errors.New("unexpected update source")
+		}
+		client = &http.Client{Timeout: 30 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" || len(via) >= 10 {
+				return errors.New("unsafe update redirect")
+			}
+			return nil
+		}}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if !filepath.IsLocal(asset.Name) || asset.Name == "." || filepath.Base(asset.Name) != asset.Name {
+		return "", errors.New("invalid release asset name")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
@@ -44,12 +55,18 @@ func Download(ctx context.Context, client *http.Client, asset Asset, dir string,
 		return "", fmt.Errorf("the download answered %s", resp.Status)
 	}
 	path := filepath.Join(dir, filepath.Base(asset.Name))
-	out, err := os.OpenFile(path+".part", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	out, err := os.CreateTemp(dir, ".release-*")
 	if err != nil {
 		return "", err
 	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
 	hash := sha256.New()
 	total := resp.ContentLength
+	limit := int64(512 << 20)
+	if asset.Size > 0 && asset.Size < limit {
+		limit = asset.Size
+	}
 	var done int64
 	buf := make([]byte, 256<<10)
 	for {
@@ -57,11 +74,14 @@ func Download(ctx context.Context, client *http.Client, asset Asset, dir string,
 		if n > 0 {
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				out.Close()
-				os.Remove(path + ".part")
 				return "", werr
 			}
 			_, _ = hash.Write(buf[:n])
 			done += int64(n)
+			if done > limit {
+				out.Close()
+				return "", errors.New("update exceeds size limit")
+			}
 			if onProgress != nil {
 				onProgress(done, total)
 			}
@@ -71,7 +91,6 @@ func Download(ctx context.Context, client *http.Client, asset Asset, dir string,
 		}
 		if rerr != nil {
 			out.Close()
-			os.Remove(path + ".part")
 			return "", rerr
 		}
 	}
@@ -79,10 +98,9 @@ func Download(ctx context.Context, client *http.Client, asset Asset, dir string,
 		return "", err
 	}
 	if got := hex.EncodeToString(hash.Sum(nil)); !strings.EqualFold(want, got) {
-		os.Remove(path + ".part")
 		return "", fmt.Errorf("release asset SHA-256 mismatch: got %s, want %s", got, want)
 	}
-	if err := os.Rename(path+".part", path); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -182,15 +200,24 @@ func (i Installer) runMac() error {
 	if _, err := os.Stat(src); err != nil {
 		return fmt.Errorf("the disk image holds no %s", filepath.Base(i.Bundle))
 	}
-	newApp := filepath.Join(dir, filepath.Base(i.Bundle))
+	// Stage on the target filesystem before asking the app to quit. A failed
+	// copy or permission check must not remove the running version.
+	stage, err := os.MkdirTemp(filepath.Dir(i.Bundle), ".downmygo-stage-*")
+	if err != nil {
+		return err
+	}
+	newApp := filepath.Join(stage, "new.app")
+	backup := filepath.Join(stage, "previous.app")
 	if out, err := exec.Command("cp", "-R", src, newApp).CombinedOutput(); err != nil {
+		_ = os.RemoveAll(stage)
 		return fmt.Errorf("could not copy the new app: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 
 	script := filepath.Join(dir, "install.sh")
 	body := "#!/bin/sh\nset -e\n" + waitFor(i.PID) +
-		"rm -rf " + sh(i.Bundle) + "\n" +
-		"cp -R " + sh(newApp) + " " + sh(i.Bundle) + "\n" +
+		"mv " + sh(i.Bundle) + " " + sh(backup) + "\n" +
+		"if ! mv " + sh(newApp) + " " + sh(i.Bundle) + "; then mv " + sh(backup) + " " + sh(i.Bundle) + "; exit 1; fi\n" +
+		"rm -rf " + sh(stage) + "\n" +
 		"open " + sh(i.Bundle) + "\n" +
 		"rm -rf " + sh(dir) + "\n" +
 		"rm -f " + sh(i.AssetPath) + "\n"
@@ -212,8 +239,10 @@ func (i Installer) runLinux() error {
 		"mkdir -p " + sh(dir) + "/unpack\n" +
 		"tar -xzf " + sh(i.AssetPath) + " -C " + sh(dir) + "/unpack\n" +
 		"new=$(find " + sh(dir) + "/unpack -type f -name downmygo | head -n 1)\n" +
-		"cp \"$new\" " + sh(i.Bundle) + "\n" +
-		"chmod +x " + sh(i.Bundle) + "\n" +
+		"stage=$(mktemp " + sh(i.Bundle+".tmp.XXXXXX") + ")\n" +
+		"trap 'rm -f \"$stage\"' EXIT\n" +
+		"cp \"$new\" \"$stage\"\nchmod +x \"$stage\"\n" +
+		"mv -f \"$stage\" " + sh(i.Bundle) + "\n" +
 		"nohup " + sh(i.Bundle) + " >/dev/null 2>&1 &\n" +
 		"rm -rf " + sh(dir) + "\n" +
 		"rm -f " + sh(i.AssetPath) + "\n"

@@ -32,6 +32,12 @@ func appWithStore(t *testing.T) *App {
 	return New(st, s)
 }
 
+func TestPremiumHostBoundaries(t *testing.T) {
+	if !premium("cdn.rapidgator.net") || premium("rapidgator.net.example.com") || premium("notmega.nz") {
+		t.Fatal("incorrect premium host match")
+	}
+}
+
 func TestVideoAndGallerySites(t *testing.T) {
 	for _, host := range []string{"www.youtube.com", "youtu.be", "vimeo.com", "bilibili.com"} {
 		if !videoSite(host) {

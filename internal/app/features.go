@@ -30,15 +30,12 @@ import (
 // premiumHosts are the sites a debrid service can unrestrict. A link from
 // one of them is resolved before it is added.
 var premiumHosts = []string{
-	"rapidgator", "1fichier", "uptobox", "turbobit", "nitroflare", "filefactory",
-	"mediafire", "mega.nz", "uploaded", "ddownload", "katfile", "fikper",
-	"hitfile", "alfafile", "filefox", "rapidfiles", "keep2share", "tezfiles",
+	"rapidgator.net", "1fichier.com", "uptobox.com", "turbobit.net", "nitroflare.com", "filefactory.com",
+	"mediafire.com", "mega.nz", "uploaded.net", "uploaded.to", "ddownload.com", "katfile.com", "fikper.com",
+	"hitfile.net", "alfafile.net", "filefox.cc", "rapidfileshare.net", "keep2share.cc", "k2s.cc", "tezfiles.com",
 }
 
-// addLink adds a link the way the settings ask: through a debrid service,
-// through yt-dlp or gallery-dl, or through the engine. A magnet or a
-// torrent file goes to the system's torrent client, which this app does
-// not carry.
+// addLink routes torrents, hosted downloads and media before the HTTP fallback.
 func (a *App) addLink(raw string) *model.Download {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -65,7 +62,7 @@ func (a *App) addLink(raw string) *model.Download {
 
 func premium(host string) bool {
 	for _, p := range premiumHosts {
-		if strings.Contains(host, p) {
+		if host == p || strings.HasSuffix(host, "."+p) {
 			return true
 		}
 	}
@@ -287,7 +284,7 @@ func (a *App) extractDone(d *model.Download) {
 				a.toast = locales.ToastExtractFailed(err.Error())
 				return
 			}
-			if deleteArchive {
+			if deleteArchive && res.Skipped == 0 && res.Files > 0 {
 				_ = os.Remove(path)
 			}
 			a.toast = locales.ToastExtracted(res.Files, res.Dir)

@@ -37,7 +37,7 @@ func Resolve(ctx context.Context, p Provider, token, rawURL string) (Link, error
 	if token == "" {
 		return Link{}, errors.New("the service needs an API token")
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	switch p {
 	case RealDebrid:
 		return realDebrid(ctx, client, token, rawURL)
@@ -48,9 +48,7 @@ func Resolve(ctx context.Context, p Provider, token, rawURL string) (Link, error
 }
 
 func realDebrid(ctx context.Context, client *http.Client, token, rawURL string) (Link, error) {
-	endpoint := "https://api.real-debrid.com/rest/1.0/unrestrict/link?auth_token=" +
-		url.QueryEscape(token) + "&link=" + url.QueryEscape(rawURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := linkRequest(ctx, "https://api.real-debrid.com/rest/1.0/unrestrict/link", token, rawURL)
 	if err != nil {
 		return Link{}, err
 	}
@@ -75,9 +73,7 @@ func realDebrid(ctx context.Context, client *http.Client, token, rawURL string) 
 }
 
 func allDebrid(ctx context.Context, client *http.Client, token, rawURL string) (Link, error) {
-	endpoint := "https://api.alldebrid.com/v4/link/unlock?agent=downmygo&apikey=" +
-		url.QueryEscape(token) + "&link=" + url.QueryEscape(rawURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := linkRequest(ctx, "https://api.alldebrid.com/v4/link/unlock", token, rawURL)
 	if err != nil {
 		return Link{}, err
 	}
@@ -116,6 +112,19 @@ func allDebrid(ctx context.Context, client *http.Client, token, rawURL string) (
 	}, nil
 }
 
+// Keep secrets and signed source URLs out of request URLs and transport errors.
+func linkRequest(ctx context.Context, endpoint, token, rawURL string) (*http.Request, error) {
+	form := url.Values{"link": {rawURL}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", "downmygo")
+	return req, nil
+}
+
 func getJSON(client *http.Client, req *http.Request, dst any) error {
 	resp, err := client.Do(req)
 	if err != nil {
@@ -126,8 +135,8 @@ func getJSON(client *http.Client, req *http.Request, dst any) error {
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("the service answered %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("the service answered HTTP %d", resp.StatusCode)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("the service answered something else: %w", err)

@@ -46,68 +46,68 @@ func Extract(archive string, opts Options) (Result, error) {
 	}
 	dir := opts.Dir
 	if dir == "" {
-		dir = filepath.Join(filepath.Dir(archive), strings.TrimSuffix(filepath.Base(archive), filepath.Ext(archive)))
-		dir = strings.TrimSuffix(dir, ".tar")
+		base := filepath.Base(archive)
+		base = strings.TrimSuffix(base, filepath.Ext(base))
+		if strings.HasPrefix(kind, "tar") && kind != "tar" && strings.HasSuffix(strings.ToLower(base), ".tar") {
+			base = base[:len(base)-4]
+		}
+		if !filepath.IsLocal(base) || strings.Trim(base, ". ") == "" {
+			return Result{}, errors.New("invalid archive folder name")
+		}
+		dir = filepath.Join(filepath.Dir(archive), base)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir = filepath.Clean(dir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return Result{}, err
 	}
-	res := Result{Dir: dir}
-	var err error
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return Result{}, errors.New("archive destination must be a real directory")
+	}
+	parent, err := os.OpenRoot(filepath.Dir(dir))
+	if err != nil {
+		return Result{}, err
+	}
+	defer parent.Close()
+	root, err := parent.OpenRoot(filepath.Base(dir))
+	if err != nil {
+		return Result{}, err
+	}
+	defer root.Close()
+	if opts.MaxBytes <= 0 || opts.MaxBytes > 8<<30 {
+		opts.MaxBytes = 8 << 30
+	}
+	if opts.MaxEntries <= 0 || opts.MaxEntries > 50000 {
+		opts.MaxEntries = 50000
+	}
+	out := &output{Root: root, Options: opts, result: Result{Dir: dir}}
 	switch kind {
 	case "zip":
-		err = extractZip(archive, dir, opts, &res)
+		err = extractZip(archive, out)
 	case "7z":
-		err = extractSevenZip(archive, dir, opts, &res)
+		err = extractSevenZip(archive, out)
 	case "rar":
-		err = extractRar(archive, dir, opts, &res)
+		err = extractRar(archive, out)
 	default:
-		err = extractTar(archive, kind, dir, opts, &res)
+		err = extractTar(archive, kind, out)
 	}
-	return res, err
+	return out.result, err
 }
 
-func extractSevenZip(archive, dir string, opts Options, res *Result) error {
+func extractSevenZip(archive string, o *output) error {
 	zr, err := sevenzip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
 	for _, f := range zr.File {
-		target, err := safePath(dir, f.Name)
-		if err != nil {
+		if err := o.entry(f.Name, f.Mode(), f.FileInfo().Size(), f.Open); err != nil {
 			return err
 		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if !opts.Overwrite {
-			if _, err := os.Stat(target); err == nil {
-				continue
-			}
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		n, err := writeFile(target, rc)
-		rc.Close()
-		if err != nil {
-			return err
-		}
-		res.Files++
-		res.Bytes += n
 	}
 	return nil
 }
 
-func extractRar(archive, dir string, opts Options, res *Result) error {
+func extractRar(archive string, o *output) error {
 	rr, err := rardecode.OpenReader(archive)
 	if err != nil {
 		return err
@@ -121,34 +121,13 @@ func extractRar(archive, dir string, opts Options, res *Result) error {
 		if err != nil {
 			return err
 		}
-		target, err := safePath(dir, h.Name)
-		if err != nil {
+		if err := o.entry(h.Name, h.Mode(), h.UnPackedSize, func() (io.ReadCloser, error) { return io.NopCloser(rr), nil }); err != nil {
 			return err
 		}
-		if h.IsDir {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if !opts.Overwrite {
-			if _, err := os.Stat(target); err == nil {
-				continue
-			}
-		}
-		n, err := writeFile(target, rr)
-		if err != nil {
-			return err
-		}
-		res.Files++
-		res.Bytes += n
 	}
 }
 
-func extractTar(archive, kind, dir string, opts Options, res *Result) error {
+func extractTar(archive, kind string, o *output) error {
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -181,33 +160,12 @@ func extractTar(archive, kind, dir string, opts Options, res *Result) error {
 		if err != nil {
 			return err
 		}
-		target, err := safePath(dir, h.Name)
-		if err != nil {
-			return err
+		var open func() (io.ReadCloser, error)
+		if h.Typeflag == tar.TypeReg {
+			open = func() (io.ReadCloser, error) { return io.NopCloser(tr), nil }
 		}
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			if !opts.Overwrite {
-				if _, err := os.Stat(target); err == nil {
-					continue
-				}
-			}
-			n, err := writeFile(target, tr)
-			if err != nil {
-				return err
-			}
-			res.Files++
-			res.Bytes += n
-		case tar.TypeSymlink, tar.TypeLink:
-			// Links are how an archive escapes its folder; leave them out.
-			continue
+		if err := o.entry(h.Name, h.FileInfo().Mode(), h.Size, open); err != nil {
+			return err
 		}
 	}
 }

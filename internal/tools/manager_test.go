@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,10 @@ func TestManagerDownloadsYtDlp(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	body := []byte("#!/bin/sh\necho 2026.01.01\n")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/SHA2-256SUMS" {
+			fmt.Fprintf(w, "%x  %s\n", sha256.Sum256(body), ytDlpAsset(runtime.GOOS, runtime.GOARCH))
+			return
+		}
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
@@ -60,6 +65,23 @@ func TestManagerDownloadsYtDlp(t *testing.T) {
 	}
 }
 
+func TestRejectToolChecksumMismatch(t *testing.T) {
+	dir := t.TempDir()
+	m := Manager{Dir: dir}
+	path := m.managedPath(YtDlp)
+	if err := os.WriteFile(path, []byte("previous"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "not the expected tool") }))
+	defer srv.Close()
+	if err := m.download(t.Context(), YtDlp, srv.URL, path, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("accepted wrong checksum")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "previous" {
+		t.Fatal("previous tool was overwritten")
+	}
+}
+
 func TestManagerInstallsGallery(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix launcher")
@@ -68,7 +90,7 @@ func TestManagerInstallsGallery(t *testing.T) {
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 	python := filepath.Join(bin, "python3")
-	err := os.WriteFile(python, []byte("#!/bin/sh\ncase \"$*\" in *'pip --isolated install'*'--target'*gallery-dl) exit 0;; '-m gallery_dl --version') echo 1.32.21;; *) exit 1;; esac\n"), 0755)
+	err := os.WriteFile(python, []byte("#!/bin/sh\ncase \"$*\" in *'pip --isolated install'*'--target'*gallery-dl) exit 0;; '-I -c '*' --version') echo 1.32.21;; *) exit 1;; esac\n"), 0755)
 	if err != nil {
 		t.Fatal(err)
 	}

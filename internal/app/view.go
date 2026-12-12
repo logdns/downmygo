@@ -1378,11 +1378,8 @@ func (a *App) browseFolder(dst *string) {
 func (a *App) applySettings() {
 	a.global.SetRate(a.st.Settings.GlobalLimit)
 	a.eng.SetLimits(a.st.Settings.PerDownloadLimit)
-	if a.st.Settings.RemoteEnabled {
-		_ = a.StartAPI(true)
-	} else if a.api != nil {
-		a.api.Close()
-		a.api = nil
+	if err := a.StartAPI(a.st.Settings.RemoteEnabled); err != nil {
+		a.toast = err.Error()
 	}
 }
 

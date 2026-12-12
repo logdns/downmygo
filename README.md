@@ -41,7 +41,7 @@
 
 **订阅与解压** · RSS / Atom 订阅 · zip / 7z / rar / tar / gz / bz2 / xz 自动解压（拒绝路径穿越）
 
-**网络** · 加密 DNS（DoH / DoT）· VPN 网卡绑定 · debrid（Real-Debrid / AllDebrid）
+**网络** · 加密 DNS（DoH / DoT）· HTTP 下载本地 IP 绑定 · debrid（Real-Debrid / AllDebrid）
 
 **自动化** · 本地 API + 手机远程页 · MCP 服务 · 命令行 · `downmygo://` 与 `magnet:` 深链
 
@@ -65,7 +65,7 @@
 
 ## 构建
 
-需要 Go 1.27.4 或更新版本。MyGo CLI 已锁定在 `go.mod`，不必全局安装。环境准备、依赖更新和发版步骤见[开发与发布](docs/05-development.md)。
+需要 Go 1.27.5 或更新版本。MyGo CLI 已锁定在 `go.mod`，不必全局安装。环境准备、依赖更新和发版步骤见[开发与发布](docs/05-development.md)。
 
 ```sh
 git clone https://github.com/logdns/downmygo
@@ -97,7 +97,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
      -d '{"url":"https://example.com/a.zip"}' http://127.0.0.1:8463/api/add
 ```
 
-设置 → 高级 → 「允许局域网内的手机控制」后，手机打开 `http://<电脑IP>:8463` 即可。
+默认仅监听 `127.0.0.1`。API 只接受 `Authorization: Bearer` 请求头，写操作使用 POST，不再接受 URL 里的 `token`。
+
+手机控制：在设置 → 高级中开启局域网控制，打开 `http://<电脑IP>:8463`，按提示输入令牌。刷新后须重新输入。**局域网控制使用明文 HTTP，只在可信网络开启，不要映射到公网。**
 
 ## 文档
 

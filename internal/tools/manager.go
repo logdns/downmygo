@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,7 +38,12 @@ func (m *Manager) client() *http.Client {
 	if m.Client != nil {
 		return m.Client
 	}
-	return &http.Client{Timeout: 10 * time.Minute}
+	return &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || req.URL.Scheme != "https" {
+			return errors.New("unsafe tool download redirect")
+		}
+		return nil
+	}}
 }
 
 func (m *Manager) dir() string {
@@ -88,7 +95,7 @@ func (m *Manager) Ensure(ctx context.Context, kind Kind) (string, error) {
 }
 
 func (m *Manager) install(ctx context.Context, kind Kind) (string, error) {
-	if err := os.MkdirAll(m.dir(), 0o755); err != nil {
+	if err := os.MkdirAll(m.dir(), 0o700); err != nil {
 		return "", err
 	}
 	var err error
@@ -161,9 +168,30 @@ var (
 )
 
 func (m *Manager) installYtDlp(ctx context.Context) error {
-	url := ytDlpBase + ytDlpAsset(runtime.GOOS, runtime.GOARCH)
-	path := filepath.Join(m.dir(), "yt-dlp"+exeSuffix())
-	return m.download(ctx, YtDlp, url, path, 0o755)
+	asset := ytDlpAsset(runtime.GOOS, runtime.GOARCH)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ytDlpBase+"SHA2-256SUMS", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := m.client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("yt-dlp checksums: %s", resp.Status)
+	}
+	manifest, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	if err != nil {
+		return err
+	}
+	for line := range strings.SplitSeq(string(manifest), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == asset && len(fields[0]) == 2*sha256.Size {
+			return m.download(ctx, YtDlp, ytDlpBase+asset, m.managedPath(YtDlp), fields[0])
+		}
+	}
+	return errors.New("missing yt-dlp release checksum")
 }
 
 // --- gallery-dl ---
@@ -174,7 +202,7 @@ func (m *Manager) installGalleryDL(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return m.download(ctx, GalleryDL, url, m.managedPath(GalleryDL), 0755)
+		return m.download(ctx, GalleryDL, url, m.managedPath(GalleryDL), "")
 	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -195,15 +223,27 @@ func (m *Manager) installGalleryDL(ctx context.Context) error {
 			_ = os.RemoveAll(lib)
 		}
 	}()
-	cmd := exec.CommandContext(ctx, python, "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input", "--only-binary=:all:", "--index-url", "https://pypi.org/simple", "--target", lib, "gallery-dl")
+	cmd := exec.CommandContext(ctx, python, "-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input", "--only-binary=:all:", "--index-url", "https://pypi.org/simple", "--target", lib, "gallery-dl")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("install gallery-dl with pip: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	launcher := m.managedPath(GalleryDL)
-	tmp := launcher + ".part"
+	file, err := os.CreateTemp(m.dir(), ".gallery-*")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
 	defer os.Remove(tmp)
-	script := "#!/bin/sh\nexport PYTHONPATH=" + shQuote(lib) + "\nexec " + shQuote(python) + " -m gallery_dl \"$@\"\n"
-	if err := os.WriteFile(tmp, []byte(script), 0755); err != nil {
+	// Isolate Python from the working directory and user site-packages.
+	script := "#!/bin/sh\nexec " + shQuote(python) + " -I -c 'import sys,runpy;sys.path.insert(0,sys.argv.pop(1));runpy.run_module(\"gallery_dl\",run_name=\"__main__\")' " + shQuote(lib) + " \"$@\"\n"
+	_, err = file.WriteString(script)
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0700); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, launcher); err != nil {
@@ -240,7 +280,7 @@ func galleryWindowsURL(ctx context.Context, client *http.Client) (string, error)
 
 // --- fetching ---
 
-func (m *Manager) download(ctx context.Context, kind Kind, url, path string, perm os.FileMode) error {
+func (m *Manager) download(ctx context.Context, kind Kind, url, path, digest string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -254,44 +294,47 @@ func (m *Manager) download(ctx context.Context, kind Kind, url, path string, per
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s answered %s", url, resp.Status)
 	}
-	tmp := path + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	out, err := os.CreateTemp(m.dir(), ".tool-*")
 	if err != nil {
 		return err
 	}
-	total := resp.ContentLength
-	var done int64
-	buf := make([]byte, 128<<10)
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := out.Write(buf[:n]); werr != nil {
-				out.Close()
-				os.Remove(tmp)
-				return werr
-			}
-			done += int64(n)
-			if m.Progress != nil {
-				m.Progress(kind, done, total)
-			}
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			out.Close()
-			os.Remove(tmp)
-			return rerr
-		}
+	tmp := out.Name()
+	defer os.Remove(tmp)
+	hash := sha256.New()
+	const limit = 256 << 20
+	reader := io.LimitReader(resp.Body, limit+1)
+	progress := &downloadProgress{report: m.Progress, kind: kind, total: resp.ContentLength}
+	n, err := io.Copy(io.MultiWriter(out, hash, progress), reader)
+	if cerr := out.Close(); err == nil {
+		err = cerr
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, perm); err != nil {
+	if n == 0 || n > limit {
+		return errors.New("unexpected tool download size")
+	}
+	if kind == YtDlp && !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), digest) {
+		return errors.New("yt-dlp SHA-256 mismatch")
+	}
+	if err := os.Chmod(tmp, 0700); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+type downloadProgress struct {
+	report      func(Kind, int64, int64)
+	kind        Kind
+	done, total int64
+}
+
+func (p *downloadProgress) Write(b []byte) (int, error) {
+	p.done += int64(len(b))
+	if p.report != nil {
+		p.report(p.kind, p.done, p.total)
+	}
+	return len(b), nil
 }
 
 func exeSuffix() string {

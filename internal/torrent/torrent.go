@@ -381,7 +381,9 @@ func (e *Engine) Remove(id string) {
 
 // Name is the name a torrent writes, once its metadata is here.
 func (e *Engine) Name(id string) string {
-	if j := e.get(id); j != nil {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if j := e.jobs[id]; j != nil {
 		return j.name
 	}
 	return ""
@@ -389,7 +391,9 @@ func (e *Engine) Name(id string) string {
 
 // Done says whether a torrent is complete.
 func (e *Engine) Done(id string) bool {
-	if j := e.get(id); j != nil {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if j := e.jobs[id]; j != nil {
 		return j.done
 	}
 	return false
@@ -457,7 +461,7 @@ func (p peerAddr) String() string { return string(p) }
 // Files lists what a torrent writes.
 func (e *Engine) Files(id string) []string {
 	j := e.get(id)
-	if j == nil {
+	if j == nil || j.torrent.Info() == nil {
 		return nil
 	}
 	var out []string

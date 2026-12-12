@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 )
@@ -32,7 +31,9 @@ func TestAPIAuth(t *testing.T) {
 		{"no token", "/api/downloads", "", http.StatusUnauthorized},
 		{"wrong token", "/api/downloads", "Bearer nope", http.StatusUnauthorized},
 		{"header token", "/api/downloads", "Bearer secret", http.StatusOK},
-		{"query token", "/api/downloads?token=secret", "", http.StatusOK},
+		{"query token", "/api/downloads?token=secret", "", http.StatusUnauthorized},
+		{"raw token", "/api/downloads", "secret", http.StatusUnauthorized},
+		{"GET cannot change state", "/api/remove", "Bearer secret", http.StatusMethodNotAllowed},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -66,7 +67,7 @@ func TestAPIHealth(t *testing.T) {
 	}
 }
 
-func TestAPIRemotePageCarriesTheToken(t *testing.T) {
+func TestAPIRemotePageNeverCarriesTheToken(t *testing.T) {
 	s := apiFor(t)
 
 	// A device that only knows the address must not read the token from
@@ -83,14 +84,18 @@ func TestAPIRemotePageCarriesTheToken(t *testing.T) {
 		t.Fatal("the token placeholder was left in the page")
 	}
 
-	// Opened with the token, the page carries it, so the phone does not
-	// have to type it again.
+	first := w.Header().Get("Content-Security-Policy")
 	w = httptest.NewRecorder()
 	s.page(w, httptest.NewRequest(http.MethodGet, "/?token=secret", nil))
-	if !strings.Contains(w.Body.String(), `let TOKEN = "secret"`) {
-		t.Fatal("the page does not carry the token it was opened with")
+	policy := w.Header().Get("Content-Security-Policy")
+	if policy == first || !strings.Contains(policy, "frame-ancestors 'none'") || !strings.Contains(policy, "script-src 'nonce-") {
+		t.Fatal("missing per-response CSP")
 	}
-
+	for _, unsafe := range []string{"secret", "__NONCE__", "innerHTML", "onclick=", "localStorage.setItem"} {
+		if strings.Contains(w.Body.String(), unsafe) {
+			t.Errorf("unexpected %q", unsafe)
+		}
+	}
 	w = httptest.NewRecorder()
 	s.page(w, httptest.NewRequest(http.MethodGet, "/nope", nil))
 	if w.Code != http.StatusNotFound {
@@ -110,6 +115,8 @@ func TestAPIAddRejectsBadRequests(t *testing.T) {
 		{"bad JSON", http.MethodPost, "{", http.StatusBadRequest},
 		{"not a link", http.MethodPost, `{"url":"file:///etc/passwd"}`, http.StatusBadRequest},
 		{"empty", http.MethodPost, `{"url":""}`, http.StatusBadRequest},
+		{"local torrent", http.MethodPost, `{"url":"local.torrent"}`, http.StatusBadRequest},
+		{"remote directory", http.MethodPost, `{"url":"https://example.org/file","dir":"/other"}`, http.StatusForbidden},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -133,26 +140,5 @@ func TestAPIPauseAndResumeNeedAnID(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("status = %d", w.Code)
 		}
-	}
-}
-
-func TestAPITokenCannotLeaveTheScript(t *testing.T) {
-	a := demoApp(t)
-	a.st.Settings.APIToken = `x"</script><script>alert(1)</script>`
-	s := &apiServer{app: a, token: a.st.Settings.APIToken, pageHTML: remotePageHTML("en")}
-	r := httptest.NewRequest(http.MethodGet, "/?token="+url.QueryEscape(a.st.Settings.APIToken), nil)
-	w := httptest.NewRecorder()
-	s.page(w, r)
-	body := w.Body.String()
-	if strings.Contains(body, "</script><script>alert(1)") {
-		t.Fatal("the token closed the script element")
-	}
-	want := `let TOKEN = "x\"\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e";`
-	if !strings.Contains(body, want) {
-		i := strings.Index(body, "let TOKEN")
-		if i < 0 {
-			t.Fatalf("the page has no token line")
-		}
-		t.Fatalf("the token is not escaped:\n%s", body[i:i+120])
 	}
 }

@@ -132,7 +132,7 @@ func (s *Store) Load() (*State, error) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		// Keep the broken file for the user, and start clean rather than
 		// refusing to open the app.
-		_ = os.WriteFile(s.path+".broken", data, 0o600)
+		_ = WriteFileAtomic(s.path+".broken", data, 0o600)
 		fresh := s.fresh()
 		return fresh, fmt.Errorf("state.json was unreadable (%v); a copy is at state.json.broken", err)
 	}

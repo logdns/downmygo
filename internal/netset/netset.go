@@ -70,6 +70,19 @@ func NewResolver(spec string) (Resolver, error) {
 	return nil, fmt.Errorf("unknown DNS setting %q", spec)
 }
 
+// BoundResolver uses the download source address for the encrypted DNS
+// connection too. The resolver hostname itself still needs bootstrap DNS.
+func BoundResolver(spec string, dialer *net.Dialer) (Resolver, error) {
+	r, err := NewResolver(spec)
+	switch v := r.(type) {
+	case *doh:
+		v.client.Transport.(*http.Transport).DialContext = dialer.DialContext
+	case *dot:
+		v.dialer = dialer
+	}
+	return r, err
+}
+
 // Dialer returns a dialer that resolves with r and binds to bindIP, both
 // of which may be empty.
 func Dialer(bindIP string, r Resolver) *net.Dialer {
@@ -136,8 +149,9 @@ func newDoH(spec string) (Resolver, error) {
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	return &doh{endpoint: endpoint, client: &http.Client{
-		Transport: tr,
-		Timeout:   10 * time.Second,
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       10 * time.Second,
 	}}, nil
 }
 
@@ -185,6 +199,7 @@ func (d *doh) ask(ctx context.Context, msg []byte) ([]net.IP, error) {
 // --- DNS over TLS ---
 
 type dot struct {
+	dialer *net.Dialer
 	server string
 	// tls is the client's configuration; nil is the system's roots.
 	tls *tls.Config
@@ -219,7 +234,12 @@ func (d *dot) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 func (d *dot) ask(ctx context.Context, msg []byte) ([]net.IP, error) {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	dialer := d.dialer
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
 	conn, err := dialer.DialContext(ctx, "tcp", d.server)
 	if err != nil {
 		return nil, err

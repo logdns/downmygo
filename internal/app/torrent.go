@@ -73,7 +73,7 @@ func (a *App) addTorrent(raw string) *model.Download {
 					return
 				}
 				if p.Name != "" && d.FileName != p.Name {
-					d.FileName = p.Name
+					d.FileName = engine.SanitizeName(p.Name)
 				}
 				if p.Size > 0 {
 					d.Size = p.Size
@@ -167,19 +167,37 @@ func (a *App) resumeTorrent(d *model.Download) {
 
 // removeTorrent drops a torrent and, when asked, its files.
 func (a *App) removeTorrent(d *model.Download, deleteFile bool) {
+	var files []string
 	if a.torrents != nil {
+		if deleteFile {
+			files = a.torrents.Files(d.ID)
+		}
 		a.torrents.Remove(d.ID)
 	}
 	if cancel, ok := a.torrentCancels[d.ID]; ok {
 		cancel()
 		delete(a.torrentCancels, d.ID)
 	}
-	if deleteFile {
-		// A torrent writes a file or a folder named after it; it must be
-		// inside the download folder, whatever the name says.
-		path := filepath.Join(d.Dir, d.FileName)
-		if rel, err := filepath.Rel(d.Dir, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			_ = os.RemoveAll(path)
+	// Never delete a tree inferred from a magnet display name. Without live
+	// metadata there is no safe list of files to remove.
+	if len(files) > 0 {
+		removeTorrentFiles(d.Dir, files)
+	}
+}
+
+func removeTorrentFiles(dir string, files []string) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	for _, file := range files {
+		rel, err := filepath.Rel(dir, file)
+		if err != nil || rel == "." || !filepath.IsLocal(rel) {
+			continue
+		}
+		if st, err := root.Lstat(rel); err == nil && st.Mode().IsRegular() {
+			_ = root.Remove(rel)
 		}
 	}
 }

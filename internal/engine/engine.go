@@ -398,14 +398,18 @@ func (j *job) runRanges() {
 }
 
 func (j *job) openPart() error {
-	f, err := os.OpenFile(j.d.PartPath(), os.O_CREATE|os.O_RDWR, 0o644)
+	if st, err := os.Lstat(j.d.PartPath()); err == nil && !st.Mode().IsRegular() {
+		return errors.New("unsafe partial download path")
+	}
+	f, err := os.OpenFile(j.d.PartPath(), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("cannot write %s: %w", j.d.PartPath(), err)
 	}
 	j.file = f
 	if j.size > 0 {
 		if err := f.Truncate(j.size); err != nil {
-			// A sparse file is an optimisation; a full disk is not.
+			_ = f.Close()
+			j.file = nil
 			return fmt.Errorf("cannot make room for the file: %w", err)
 		}
 	}
@@ -616,7 +620,7 @@ func (j *job) fetch(idx int) error {
 
 func (j *job) runSingle() {
 	_ = os.Remove(j.d.PartPath())
-	f, err := os.OpenFile(j.d.PartPath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(j.d.PartPath(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		j.fail(fmt.Errorf("cannot write %s: %w", j.d.PartPath(), err))
 		j.emit(model.StatusError)
@@ -796,7 +800,9 @@ func (j *job) finishFile() error {
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return err
 	}
-	_ = os.Remove(final)
+	if _, err := os.Lstat(final); !os.IsNotExist(err) {
+		return errors.New("download destination already exists or cannot be checked")
+	}
 	if err := os.Rename(part, final); err != nil {
 		return fmt.Errorf("cannot move the file into place: %w", err)
 	}
@@ -895,7 +901,7 @@ func (j *job) saveState() {
 	if err != nil {
 		return
 	}
-	_ = store.WriteFileAtomic(j.d.StatePath(), data, 0o644)
+	_ = store.WriteFileAtomic(j.d.StatePath(), data, 0o600)
 }
 
 // FormatBytes writes a size the way the list does.

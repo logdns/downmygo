@@ -1,13 +1,16 @@
 package app
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -90,6 +93,10 @@ func (a *App) StartAPI(lan bool) error {
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       20 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -114,25 +121,42 @@ func (a *App) onMain(fn func()) {
 		return
 	}
 	done := make(chan struct{})
+	var claimed atomic.Bool
 	win.Update(func() {
+		if !claimed.CompareAndSwap(false, true) {
+			return
+		}
 		defer close(done)
 		fn()
 	})
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
+		// Cancel a queued callback or wait until the running one has finished
+		// writing its result before reading that result on the HTTP goroutine.
+		if !claimed.CompareAndSwap(false, true) {
+			<-done
+		}
 	}
 }
 
 func (s *apiServer) auth(next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if token == "" {
-			token = r.URL.Query().Get("token")
-		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) != 1 {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || s.token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		switch r.URL.Path {
+		case "/api/add", "/api/pause", "/api/resume", "/api/remove", "/api/queue":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "POST only", http.StatusMethodNotAllowed)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		}
 		next(w, r)
 	}
@@ -171,6 +195,11 @@ func (s *apiServer) downloads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"downloads": list, "speed": speed})
 }
 
+func isLocalRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && net.ParseIP(host).IsLoopback()
+}
+
 func (s *apiServer) add(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -190,19 +219,29 @@ func (s *apiServer) add(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad JSON", http.StatusBadRequest)
 		return
 	}
-	if !looksLikeURL(strings.TrimSpace(body.URL)) && !torrent.IsTorrent(body.URL) {
+	body.URL = strings.TrimSpace(body.URL)
+	u, err := url.Parse(body.URL)
+	if err != nil || !(u.Scheme == "magnet" || (looksLikeURL(body.URL) && u.Hostname() != "")) {
 		http.Error(w, "not an http(s) link", http.StatusBadRequest)
 		return
 	}
-	var d *model.Download
-	var reason string
+	if body.Dir != "" && (s.lan || !isLocalRequest(r)) {
+		http.Error(w, "custom directory requires loopback API", http.StatusForbidden)
+		return
+	}
+	var id, name, reason string
+	capture := func(d *model.Download) {
+		if d != nil {
+			id, name = d.ID, d.FileName
+		}
+	}
 	if torrent.IsTorrent(body.URL) {
-		s.app.onMain(func() { d = s.app.addLink(body.URL) })
-		if d == nil {
+		s.app.onMain(func() { capture(s.app.addLink(body.URL)) })
+		if id == "" {
 			http.Error(w, "could not add the torrent", http.StatusBadRequest)
 			return
 		}
-		writeJSON(w, map[string]any{"id": d.ID, "name": d.FileName})
+		writeJSON(w, map[string]any{"id": id, "name": name})
 		return
 	}
 	s.app.onMain(func() {
@@ -216,19 +255,19 @@ func (s *apiServer) add(w http.ResponseWriter, r *http.Request) {
 		if body.Start != nil {
 			s.app.add.StartNow = *body.Start
 		}
-		d = s.app.commitAdd()
-		if d == nil {
+		capture(s.app.commitAdd())
+		if id == "" {
 			reason = s.app.add.Err
 		}
 	})
-	if d == nil {
+	if id == "" {
 		if reason == "" {
 			reason = "could not add the link"
 		}
 		http.Error(w, reason, http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, map[string]any{"id": d.ID, "name": d.FileName})
+	writeJSON(w, map[string]any{"id": id, "name": name})
 }
 
 func (s *apiServer) pause(w http.ResponseWriter, r *http.Request) {
@@ -307,45 +346,24 @@ func (s *apiServer) options(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, body)
 }
 
-// page is the remote control page: a small, self-contained page a phone
-// on the same network opens. The token is injected, so the page can call
-// the API without asking the user to copy it.
+// page serves a credential-free document. Only the per-response nonce changes.
 func (s *apiServer) page(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
+	nonce := rand.Text()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
-	// The page carries the token only when it was opened with it, so a
-	// device on the network cannot read it from the page alone.
-	token := ""
-	if r.URL.Query().Get("token") == s.token {
-		token = s.token
-	}
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'")
 	page := s.pageHTML
 	if page == "" {
 		page = remotePageHTML("en")
 	}
-	// The token goes into a JavaScript string: a token the user made up
-	// must not be able to leave it, nor close the script element.
-	_, _ = w.Write([]byte(strings.Replace(page, "__TOKEN__", jsString(token), 1)))
-}
-
-// jsString writes s as the inside of a JavaScript string literal, safe
-// inside a script element.
-func jsString(s string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
-		`"`, `\"`,
-		`'`, `\'`,
-		"\n", `\n`,
-		"\r", `\r`,
-		"<", `\u003c`,
-		">", `\u003e`,
-		"&", `\u0026`,
-	).Replace(s)
+	_, _ = w.Write([]byte(strings.Replace(page, "__NONCE__", nonce, 1)))
 }
 
 // remotePageHTML says the remote page in the language of msgs.
@@ -395,45 +413,77 @@ button.ghost{background:transparent;color:var(--muted);padding:6px 10px;font-siz
 <header><div class="logo">d</div><h1>downmygo</h1><span class="sub" id="speed"></span></header>
 <form id="add"><input id="url" placeholder="__PLACEHOLDER__" autocomplete="off" autocapitalize="off"><button>__ADD__</button></form>
 <div id="list"><div class="empty">__LOADING__</div></div>
-<script>
-let TOKEN = "__TOKEN__";
-if (!TOKEN) TOKEN = localStorage.getItem("downmygo-token") || "";
-if (!TOKEN) {
-  TOKEN = prompt("downmygo token (Options → Advanced)") || "";
-  if (TOKEN) localStorage.setItem("downmygo-token", TOKEN);
+<script nonce="__NONCE__">
+// Discard credentials cached by older versions. Keep the token only in this tab's memory.
+try { localStorage.removeItem("downmygo-token"); } catch {}
+let token = "";
+let busy = false;
+async function api(path, options = {}) {
+  if (!token) token = prompt("downmygo token (Options → Advanced)") || "";
+  if (!token) throw Error("Authorization required");
+  const response = await fetch(path, {...options, redirect:"error", headers:{Authorization:"Bearer "+token, "Content-Type":"application/json"}});
+  if (response.status === 401) token = "";
+  if (!response.ok) throw Error(response.status + " " + response.statusText);
+  return response.json();
 }
-const api = (p, o={}) => fetch(p, {...o, headers:{...o.headers, "Authorization":"Bearer "+TOKEN, "Content-Type":"application/json"}}).then(r => r.json());
 const fmt = n => n>=1073741824?(n/1073741824).toFixed(1)+" GB":n>=1048576?(n/1048576).toFixed(1)+" MB":n>=1024?(n/1024).toFixed(0)+" KB":n+" B";
 const spd = n => n>0?fmt(n)+"/s":"";
-let busy = false;
-async function load(){
-  try{
-    const d = await api("/api/downloads");
-    document.getElementById("speed").textContent = d.speed>0 ? spd(d.speed) : "";
-    const list = document.getElementById("list");
-    if(!d.downloads.length){ list.innerHTML = '<div class="empty">__EMPTY__</div>'; return; }
-    list.innerHTML = d.downloads.map(x => {
-      const pct = x.percent < 0 ? 0 : Math.round(x.percent*100);
-      const cls = x.status === "Complete" ? "card done" : x.status === "Error" ? "card err" : "card";
-      const state = x.status === "Downloading" ? spd(x.speed) : x.statusText;
-      return '<div class="'+cls+'"><div class="row"><div class="name">'+esc(x.name)+'</div><div class="pct">'+(x.status==="Complete"?"100%":pct+"%")+'</div></div>'+
-        '<div class="meta">'+of(x)+' · '+esc(state)+(x.error?' · '+esc(x.error):'')+'</div>'+
-        '<div class="bar"><i style="width:'+(x.status==="Complete"?100:pct)+'%"></i></div>'+
-        '<div class="row" style="margin-top:8px">'+
-        (x.status==="Downloading"||x.status==="Connecting"?'<button class="ghost" onclick="act(\'pause\',\''+x.id+'\')">__PAUSE__</button>':'')+
-        (x.status==="Paused"||x.status==="Error"?'<button class="ghost" onclick="act(\'resume\',\''+x.id+'\')">__RESUME__</button>':'')+
-        '<button class="ghost" style="margin-left:auto" onclick="act(\'remove\',\''+x.id+'\')">__REMOVE__</button></div></div>';
-    }).join("");
-  }catch(e){}
-}
 const of = x => "__OF__".replace("__DONE__", fmt(x.done)).replace("__SIZE__", x.size>0?fmt(x.size):"?");
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
-async function act(what,id){ await api("/api/"+what+"?id="+encodeURIComponent(id),{method:"POST"}); load(); }
-document.getElementById("add").onsubmit = async e => {
-  e.preventDefault(); const u = document.getElementById("url");
-  if(!u.value.trim()) return;
-  await api("/api/add",{method:"POST",body:JSON.stringify({url:u.value.trim()})});
-  u.value=""; load();
-};
-load(); setInterval(load, 2000);
+const list = document.getElementById("list");
+const speed = document.getElementById("speed");
+function node(parent, tag, cls, text = "") {
+  const el = document.createElement(tag);
+  el.className = cls;
+  el.textContent = text;
+  parent.append(el);
+  return el;
+}
+function card(x) {
+  const pct = x.status === "Complete" ? 100 : Math.max(0, Math.min(100, Math.round(x.percent*100)));
+  const el = node(list, "div", x.status === "Complete" ? "card done" : x.status === "Error" ? "card err" : "card");
+  const title = node(el, "div", "row");
+  node(title, "div", "name", x.name);
+  node(title, "div", "pct", pct+"%");
+  const state = x.status === "Downloading" ? spd(x.speed) : x.statusText;
+  node(el, "div", "meta", [of(x), state, x.error].filter(Boolean).join(" · "));
+  node(node(el, "div", "bar"), "i", "").style.width = pct+"%";
+  const row = node(el, "div", "row");
+  row.style.marginTop = "8px";
+  function action(name, label) {
+    const button = node(row, "button", "ghost", label);
+    if (name === "remove") button.style.marginLeft = "auto";
+    button.addEventListener("click", async () => {
+      try { await api("/api/"+name+"?id="+encodeURIComponent(x.id), {method:"POST"}); await load(); }
+      catch (err) { speed.textContent = err.message; }
+    });
+  }
+  if (["Downloading", "Connecting", "Seeding"].includes(x.status)) action("pause", "__PAUSE__");
+  if (["Paused", "Error"].includes(x.status)) action("resume", "__RESUME__");
+  action("remove", "__REMOVE__");
+}
+async function load() {
+  if (busy) return;
+  busy = true;
+  try {
+    const result = await api("/api/downloads");
+    speed.textContent = spd(result.speed);
+    list.replaceChildren();
+    if (!result.downloads.length) node(list,"div","empty","__EMPTY__");
+    result.downloads.forEach(card);
+  } catch (err) {
+    list.replaceChildren();
+    node(list,"button","ghost",err.message+" ↻").addEventListener("click",load);
+  } finally { busy = false; }
+}
+document.getElementById("add").addEventListener("submit", async event => {
+  event.preventDefault();
+  const u = document.getElementById("url");
+  if (!u.value.trim()) return;
+  try {
+    await api("/api/add",{method:"POST",body:JSON.stringify({url:u.value.trim()})});
+    u.value = "";
+    await load();
+  } catch (err) { speed.textContent = err.message; }
+});
+load(); setInterval(() => { if (token) load(); }, 2000);
 </script></body></html>`

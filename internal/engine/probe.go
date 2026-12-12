@@ -34,13 +34,17 @@ func NewClient(o RequestOptions) *http.Client {
 	dialer := netset.Dialer(o.BindIP, nil)
 	// A resolver that is not the system's resolves every connection, so
 	// the names a download uses never go out in clear text.
-	resolver, err := netset.NewResolver(o.DNS)
+	resolver, err := netset.BoundResolver(o.DNS, dialer)
+	dial := netset.DialContext(dialer, resolver)
+	if ip := strings.TrimSpace(o.BindIP); ip != "" && (net.ParseIP(ip) == nil || net.ParseIP(ip).IsUnspecified()) {
+		err = errors.New("invalid local bind address")
+	}
 	if err != nil {
-		resolver = nil
+		dial = func(context.Context, string, string) (net.Conn, error) { return nil, err }
 	}
 	tr := &http.Transport{
 		Proxy:                 proxyFunc(o.Proxy),
-		DialContext:           netset.DialContext(dialer, resolver),
+		DialContext:           dial,
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   max(8, o.MaxConns),
@@ -57,6 +61,14 @@ func NewClient(o RequestOptions) *http.Client {
 			if len(via) >= 10 {
 				return errors.New("too many redirects")
 			}
+			for _, prior := range via {
+				if !strings.EqualFold(prior.URL.Host, req.URL.Host) || prior.URL.Scheme != req.URL.Scheme {
+					req.Header.Del("Cookie")
+					req.Header.Del("Authorization")
+					req.Header.Del("Referer")
+					break
+				}
+			}
 			return nil
 		},
 	}
@@ -70,8 +82,8 @@ func proxyFunc(v string) func(*http.Request) (*url.URL, error) {
 		return http.ProxyFromEnvironment
 	}
 	u, err := url.Parse(v)
-	if err != nil || u.Host == "" {
-		return nil
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+		return func(*http.Request) (*url.URL, error) { return nil, errors.New("invalid proxy configuration") }
 	}
 	return http.ProxyURL(u)
 }
